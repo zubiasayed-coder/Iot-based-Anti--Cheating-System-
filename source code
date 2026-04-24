@@ -1,0 +1,296 @@
+/*
+ * =====================================================
+ *   IoT ANTI-CHEATING SYSTEM — ESP32-CAM
+ *   Components: ESP32-CAM, PIR, HC-SR04, KY-038,
+ *               Buzzer, Green LED, Red LED
+ * =====================================================
+ */
+
+#include "esp_camera.h"
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include "esp_timer.h"
+#include "img_converters.h"
+#include "Arduino.h"
+#include "fb_gfx.h"
+#include "soc/soc.h"
+#include "soc/rtc_cntl_reg.h"
+#include "driver/ledc.h"
+
+// ===== WIFI SETTINGS =====
+const char* ssid     = "moto g85";
+const char* password = "123456789`  ";
+
+// ===== TEACHER DASHBOARD SERVER =====
+// Replace with your teacher dashboard PC's local IP
+const char* serverURL = "http://192.168.1.100:5000/alert";
+
+// ===== STUDENT INFO =====
+const char* studentName = "Student_1";
+const char* examRoom    = "Room_A";
+
+// ===== CAMERA PINS (AI THINKER) =====
+#define PWDN_GPIO_NUM     32
+#define RESET_GPIO_NUM    -1
+#define XCLK_GPIO_NUM      0
+#define SIOD_GPIO_NUM     26
+#define SIOC_GPIO_NUM     27
+#define Y9_GPIO_NUM       35
+#define Y8_GPIO_NUM       34
+#define Y7_GPIO_NUM       39
+#define Y6_GPIO_NUM       36
+#define Y5_GPIO_NUM       21
+#define Y4_GPIO_NUM       19
+#define Y3_GPIO_NUM       18
+#define Y2_GPIO_NUM        5
+#define VSYNC_GPIO_NUM    25
+#define HREF_GPIO_NUM     23
+#define PCLK_GPIO_NUM     22
+
+// ===== SENSOR PINS =====
+// NOTE: ESP32-CAM has limited free GPIO when camera is active
+// Safe GPIOs: 1(TX), 3(RX), 12, 13, 14, 15, 16
+#define PIR_PIN        13   // PIR motion sensor
+#define TRIG_PIN       14   // HC-SR04 Trigger
+#define ECHO_PIN       15   // HC-SR04 Echo
+#define SOUND_PIN      12   // KY-038 Digital Out
+#define BUZZER_PIN      1   // Piezo Buzzer (TX pin, disable serial or use GPIO1)
+#define LED_RED_PIN     3   // Red LED  (RX pin)
+#define LED_GREEN_PIN  16   // Green LED
+
+// ===== THRESHOLDS =====
+#define DISTANCE_THRESHOLD_CM   40   // If student leans < 40cm = suspicious
+#define SOUND_CONSECUTIVE_HITS   3   // Sound triggers needed in a row
+#define PIR_COOLDOWN_MS       3000   // ms between PIR alerts
+#define ALERT_COOLDOWN_MS     5000   // ms between server alerts
+
+// ===== STATE =====
+unsigned long lastPIRAlert    = 0;
+unsigned long lastServerAlert = 0;
+int soundHitCount = 0;
+bool cheatingFlagged = false;
+
+// =====================================================
+void setup() {
+  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0); // Disable brownout
+
+  Serial.begin(115200);
+
+  // Pin modes
+  pinMode(PIR_PIN,       INPUT);
+  pinMode(TRIG_PIN,      OUTPUT);
+  pinMode(ECHO_PIN,      INPUT);
+  pinMode(SOUND_PIN,     INPUT);
+  pinMode(BUZZER_PIN,    OUTPUT);
+  pinMode(LED_RED_PIN,   OUTPUT);
+  pinMode(LED_GREEN_PIN, OUTPUT);
+
+  // Startup LED test
+  digitalWrite(LED_GREEN_PIN, HIGH);
+  delay(500);
+  digitalWrite(LED_GREEN_PIN, LOW);
+
+  // Init Camera
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer   = LEDC_TIMER_0;
+  config.pin_d0       = Y2_GPIO_NUM;
+  config.pin_d1       = Y3_GPIO_NUM;
+  config.pin_d2       = Y4_GPIO_NUM;
+  config.pin_d3       = Y5_GPIO_NUM;
+  config.pin_d4       = Y6_GPIO_NUM;
+  config.pin_d5       = Y7_GPIO_NUM;
+  config.pin_d6       = Y8_GPIO_NUM;
+  config.pin_d7       = Y9_GPIO_NUM;
+  config.pin_xclk     = XCLK_GPIO_NUM;
+  config.pin_pclk     = PCLK_GPIO_NUM;
+  config.pin_vsync    = VSYNC_GPIO_NUM;
+  config.pin_href     = HREF_GPIO_NUM;
+  config.pin_sscb_sda = SIOD_GPIO_NUM;
+  config.pin_sscb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn     = PWDN_GPIO_NUM;
+  config.pin_reset    = RESET_GPIO_NUM;
+  config.xclk_freq_hz = 20000000;
+  config.pixel_format = PIXFORMAT_JPEG;
+  config.frame_size   = FRAMESIZE_QVGA;   // 320x240 — fast & lightweight
+  config.jpeg_quality = 15;
+  config.fb_count     = 1;
+
+  esp_err_t err = esp_camera_init(&config);
+  if (err != ESP_OK) {
+    Serial.printf("Camera init failed: 0x%x\n", err);
+    blinkError();
+    return;
+  }
+  Serial.println("Camera OK");
+
+  // Connect WiFi
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting WiFi");
+  int tries = 0;
+  while (WiFi.status() != WL_CONNECTED && tries < 20) {
+    delay(500); Serial.print(".");
+    tries++;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWiFi Connected: " + WiFi.localIP().toString());
+    digitalWrite(LED_GREEN_PIN, HIGH); // Solid green = ready
+  } else {
+    Serial.println("\nWiFi FAILED - Running offline mode");
+  }
+}
+
+// =====================================================
+void loop() {
+  bool suspicious = false;
+  String reason   = "";
+
+  // --- 1. PIR: Unusual body movement ---
+  if (digitalRead(PIR_PIN) == HIGH) {
+    unsigned long now = millis();
+    if (now - lastPIRAlert > PIR_COOLDOWN_MS) {
+      lastPIRAlert = now;
+      suspicious = true;
+      reason += "Body_Movement ";
+      Serial.println("[PIR] Body movement detected!");
+    }
+  }
+
+  // --- 2. HC-SR04: Student leaning forward ---
+  long distance = getDistance();
+  if (distance > 0 && distance < DISTANCE_THRESHOLD_CM) {
+    suspicious = true;
+    reason += "Leaning_Forward(" + String(distance) + "cm) ";
+    Serial.println("[ULTRASONIC] Too close: " + String(distance) + " cm");
+  }
+
+  // --- 3. KY-038: Whispering detection ---
+  if (digitalRead(SOUND_PIN) == HIGH) {
+    soundHitCount++;
+    if (soundHitCount >= SOUND_CONSECUTIVE_HITS) {
+      suspicious = true;
+      reason += "Whispering_Detected ";
+      soundHitCount = 0;
+      Serial.println("[SOUND] Whispering detected!");
+    }
+  } else {
+    soundHitCount = 0; // Reset if silence
+  }
+
+  // --- 4. TRIGGER ALERT ---
+  if (suspicious) {
+    cheatingFlagged = true;
+    triggerLocalAlert();
+
+    unsigned long now = millis();
+    if (now - lastServerAlert > ALERT_COOLDOWN_MS) {
+      lastServerAlert = now;
+      sendAlertToServer(reason);
+    }
+  } else {
+    // All clear
+    digitalWrite(LED_RED_PIN,   LOW);
+    digitalWrite(LED_GREEN_PIN, HIGH);
+  }
+
+  delay(200); // Scan every 200ms
+}
+
+// =====================================================
+long getDistance() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  long duration = pulseIn(ECHO_PIN, HIGH, 30000); // 30ms timeout
+  if (duration == 0) return -1;
+  return duration * 0.034 / 2;
+}
+
+// =====================================================
+void triggerLocalAlert() {
+  digitalWrite(LED_GREEN_PIN, LOW);
+  digitalWrite(LED_RED_PIN,   HIGH);
+  // Buzzer pattern: 3 beeps
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(150);
+    digitalWrite(BUZZER_PIN, LOW);
+    delay(100);
+  }
+}
+
+// =====================================================
+void sendAlertToServer(String reason) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[WIFI] Not connected, skipping server alert");
+    return;
+  }
+
+  // Capture image
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) {
+    Serial.println("[CAM] Frame capture failed");
+    sendJSONOnly(reason);
+    return;
+  }
+
+  // Build multipart POST with image + metadata
+  HTTPClient http;
+  http.begin(serverURL);
+  http.setTimeout(5000);
+
+  String boundary = "ESP32Boundary";
+  String bodyStart = "--" + boundary + "\r\n";
+  bodyStart += "Content-Disposition: form-data; name=\"student\"\r\n\r\n";
+  bodyStart += String(studentName) + "\r\n";
+  bodyStart += "--" + boundary + "\r\n";
+  bodyStart += "Content-Disposition: form-data; name=\"room\"\r\n\r\n";
+  bodyStart += String(examRoom) + "\r\n";
+  bodyStart += "--" + boundary + "\r\n";
+  bodyStart += "Content-Disposition: form-data; name=\"reason\"\r\n\r\n";
+  bodyStart += reason + "\r\n";
+  bodyStart += "--" + boundary + "\r\n";
+  bodyStart += "Content-Disposition: form-data; name=\"image\"; filename=\"alert.jpg\"\r\n";
+  bodyStart += "Content-Type: image/jpeg\r\n\r\n";
+
+  String bodyEnd = "\r\n--" + boundary + "--\r\n";
+
+  int totalLen = bodyStart.length() + fb->len + bodyEnd.length();
+
+  http.addHeader("Content-Type", "multipart/form-data; boundary=" + boundary);
+  http.addHeader("Content-Length", String(totalLen));
+
+  // Send as stream
+  WiFiClient* client = http.getStreamPtr();
+  client->print(bodyStart);
+  client->write(fb->buf, fb->len);
+  client->print(bodyEnd);
+
+  int code = http.POST("");
+  Serial.println("[SERVER] Response: " + String(code));
+  http.end();
+
+  esp_camera_fb_return(fb);
+}
+
+// =====================================================
+void sendJSONOnly(String reason) {
+  HTTPClient http;
+  http.begin(serverURL);
+  http.addHeader("Content-Type", "application/json");
+  String body = "{\"student\":\"" + String(studentName) +
+                "\",\"room\":\"" + String(examRoom) +
+                "\",\"reason\":\"" + reason + "\"}";
+  http.POST(body);
+  http.end();
+}
+
+// =====================================================
+void blinkError() {
+  for (int i = 0; i < 10; i++) {
+    digitalWrite(LED_RED_PIN, HIGH); delay(200);
+    digitalWrite(LED_RED_PIN, LOW);  delay(200);
+  }
+}
